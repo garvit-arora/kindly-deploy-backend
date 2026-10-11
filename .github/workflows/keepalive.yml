@@ -1,0 +1,20 @@
+# Keeps the Render free-tier API awake without touching Upstash or Postgres.
+# Hits only GET /api/keepalive (no auth, no DB, no Redis). Every ~10 minutes,
+# just under Render's sleep window. Disable/remove once on a paid plan.
+name: Keep Render API awake
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping keepalive endpoint
+        run: |
+          curl -fsS --max-time 60 "$KEEPALIVE_URL" > /dev/null
+          echo "Keep-alive ping OK."
+        env:
+          KEEPALIVE_URL: ${{ secrets.RENDER_KEEPALIVE_URL }}

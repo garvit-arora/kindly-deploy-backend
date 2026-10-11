@@ -9,12 +9,14 @@ require('dotenv').config()
   const {
     stopSupersededDeploymentContainer,
   } = require('../services/deploymentCleanup.service')
-  const { downloadRepository } = require('../utils/downloadRepository')
+  const { createInstallationAccessToken, getInstallationPackageJson } = require('../utils/githubApp')
+  const { dispatchImageBuild, buildGhcrImageRef } = require('../utils/githubActionsBuild')
+  const { deployImageToRender } = require('../utils/renderDeploy')
   const { waitForHttpHealth } = require('../utils/healthCheck')
   const takeScreenshot = require('../utils/takeScreenshot')
   const { uploadDeploymentScreenshot } = require('../utils/imagekit')
   const {
-    runDockerBuild,
+    runDockerPull,
     runDockerContainer,
     inspectDockerContainer,
     followDockerContainerLogs,
@@ -201,82 +203,91 @@ require('dotenv').config()
       })
 
       try {
-          repositoryPath = await downloadRepository({
-          installationId: installation.installationId,
-          repositoryFullName: deployment.project.githubRepositoryFullName,
-          commitSha: deployment.commitSha,
-          deploymentId,
-        })
-
-        const dockerfilePath = path.join(repositoryPath, 'Dockerfile')
-
-        if (deployment.buildStrategy === 'DOCKERFILE') {
-          await fs.access(dockerfilePath)
-        } else {
-          const packageJsonRaw = await fs.readFile(
-            path.join(repositoryPath, 'package.json'),
-            'utf8',
-          )
-          const packageJson = JSON.parse(packageJsonRaw)
-          const outputDir = getFrontendOutputDir(packageJson)
-
-          const generatedDockerfile = generateDockerfile({
-            kind: deployment.buildStrategy,
-            outputDir,
-          })
-
-          await fs.writeFile(dockerfilePath, generatedDockerfile)
-        }
-
-        await prisma.deploymentActivity.create({
-          data: {
-            deploymentId,
-            type: 'STATUS_CHANGED',
-            fromStatus: 'BUILDING',
-            toStatus: 'BUILDING',
-            message: 'Source code downloaded and Dockerfile found.',
-            metadata: { dockerfilePath: 'Dockerfile' },
+        // Reuse: the same commit may already have a GHCR image from an
+        // earlier READY deployment (e.g. rollback). Same bytes, no rebuild.
+        const priorBuilt = await prisma.deployment.findFirst({
+          where: {
+            projectId: deployment.project.id,
+            commitSha: deployment.commitSha,
+            status: 'READY',
+            imageTag: { startsWith: 'ghcr.io/' },
           },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, imageTag: true },
         })
 
-        const imageTag = `kindlydeploy/${deployment.project.id}:${deployment.id}`
+        let imageRef = priorBuilt?.imageTag || ''
 
-        await prisma.deploymentActivity.create({
-          data: {
-            deploymentId,
-            type: 'STATUS_CHANGED',
-            fromStatus: 'BUILDING',
-            toStatus: 'BUILDING',
-            message: 'Building Docker image.',
-            metadata: { imageTag },
-          },
-        })
-
-        const buildLogWriter = createDeploymentLogWriter({
-          deploymentId,
-          source: 'BUILD',
-        })
-
-        try {
-          await runDockerBuild({
-            repositoryPath,
-            imageTag,
-            onLog: (line) => {
-              process.stdout.write(`[${deploymentId}] ${line}`)
-              buildLogWriter.write(line)
+        if (imageRef) {
+          await prisma.deploymentActivity.create({
+            data: {
+              deploymentId,
+              type: 'STATUS_CHANGED',
+              fromStatus: 'BUILDING',
+              toStatus: 'BUILDING',
+              message: 'Reusing previously built image from GHCR.',
+              metadata: { imageRef, reusedFromDeploymentId: priorBuilt.id },
             },
           })
-        } finally {
-          await buildLogWriter.close()
+        } else {
+          const repoToken = await createInstallationAccessToken(
+            installation.installationId,
+          )
+
+          let generatedDockerfileB64 = ''
+
+          if (deployment.buildStrategy !== 'DOCKERFILE') {
+            const pkg = await getInstallationPackageJson(
+              installation.installationId,
+              deployment.project.githubRepositoryFullName,
+              deployment.commitSha,
+            ).catch(() => null)
+            const outputDir = getFrontendOutputDir((pkg && pkg.packageJson) || {})
+            const generatedDockerfile = generateDockerfile({
+              kind: deployment.buildStrategy,
+              outputDir,
+            })
+
+            generatedDockerfileB64 = Buffer.from(generatedDockerfile, 'utf8').toString('base64')
+          }
+
+          await prisma.deploymentActivity.create({
+            data: {
+              deploymentId,
+              type: 'STATUS_CHANGED',
+              fromStatus: 'BUILDING',
+              toStatus: 'BUILDING',
+              message: 'Source resolved. Building Docker image in GitHub Actions.',
+              metadata: {
+                repositoryFullName: deployment.project.githubRepositoryFullName,
+                commitSha: deployment.commitSha,
+                buildStrategy: deployment.buildStrategy,
+                imageRef: buildGhcrImageRef({ deploymentId, commitSha: deployment.commitSha }),
+              },
+            },
+          })
+
+          const buildLogWriter = createDeploymentLogWriter({
+            deploymentId,
+            source: 'BUILD',
+          })
+
+          try {
+            const built = await dispatchImageBuild({
+              deployment,
+              repoToken,
+              generatedDockerfileB64,
+              onLog: (line) => {
+                process.stdout.write(`[${deploymentId}] ${line}\n`)
+                buildLogWriter.write(line)
+              },
+            })
+
+            imageRef = built.imageRef
+          } finally {
+            await buildLogWriter.close()
+          }
         }
-
-        const containerName = `kindlydeploy-${deployment.id}`
-        const containerPort = 80
-        const subdomain = `${deployment.id}.${DEPLOYMENT_BASE_HOST}`
-        const localUrl = `http://${subdomain}`
-        const healthCheckUrl = `http://${DEPLOYMENT_HEALTH_CHECK_HOST}`
-
-        createdContainerName = containerName
 
         await prisma.deploymentActivity.create({
           data: {
@@ -284,34 +295,110 @@ require('dotenv').config()
             type: 'STATUS_CHANGED',
             fromStatus: 'BUILDING',
             toStatus: 'BUILDING',
-            message: 'Starting Docker container.',
-            metadata: { containerName, containerPort, localUrl },
+            message: 'Image ready. Starting deployment.',
+            metadata: { imageTag: imageRef },
           },
         })
 
-        const envVars = deployment.project.environmentVariables.map((variable) => ({
-          key: variable.key,
-          value: decrypt(variable.encryptedValue),
-        }))
+        // Primary path: host the GHCR image on Render (no VM, no Docker daemon).
+        // Fallback: local Docker pull + run (local dev / self-hosted Docker host).
+        let containerName = ''
+        let containerPort = 443
+        let localUrl = ''
+        let hostHeader = ''
+        let usesLocalDocker = false
 
-        await runDockerContainer({
-          imageTag,
-          containerName,
-          containerPort,
-          subdomain,
-          envVars,
-          onLog: (line) => {
-            process.stdout.write(`[${deploymentId}] ${line}`)
-          },
-        })
+        try {
+          const rendered = await deployImageToRender({
+            deployment,
+            imageRef,
+            onLog: (line) => {
+              process.stdout.write(`[${deploymentId}] ${line}\n`)
+            },
+          })
 
-        const containerStatus = await inspectDockerContainer(containerName)
+          containerName = rendered.serviceId
+          localUrl = rendered.url
 
-        if (containerStatus !== 'running') {
-          throw new Error(
-            `Docker container did not start correctly. Status: ${containerStatus}`,
-          )
+          await prisma.deploymentActivity.create({
+            data: {
+              deploymentId,
+              type: 'STATUS_CHANGED',
+              fromStatus: 'BUILDING',
+              toStatus: 'BUILDING',
+              message: 'Render accepted the image. Waiting for it to go live.',
+              metadata: { containerName, localUrl, deployId: rendered.deployId },
+            },
+          })
+        } catch (renderError) {
+          if (!/RENDER_DEPLOY_HOOK_URL/.test(renderError.message)) {
+            throw renderError
+          }
+
+          // Local Docker host fallback (preserves the original VM behaviour).
+          usesLocalDocker = true
+          containerName = `kindlydeploy-${deployment.id}`
+          containerPort = 80
+          const subdomain = `${deployment.id}.${DEPLOYMENT_BASE_HOST}`
+
+          localUrl = `http://${subdomain}`
+          hostHeader = subdomain
+
+          const pullLogWriter = createDeploymentLogWriter({
+            deploymentId,
+            source: 'BUILD',
+          })
+
+          try {
+            await runDockerPull({
+              imageRef,
+              onLog: (line) => {
+                process.stdout.write(`[${deploymentId}] ${line}`)
+                pullLogWriter.write(line)
+              },
+            })
+          } finally {
+            await pullLogWriter.close()
+          }
+
+          await prisma.deploymentActivity.create({
+            data: {
+              deploymentId,
+              type: 'STATUS_CHANGED',
+              fromStatus: 'BUILDING',
+              toStatus: 'BUILDING',
+              message: 'Starting Docker container.',
+              metadata: { containerName, containerPort, localUrl },
+            },
+          })
+
+          const envVars = deployment.project.environmentVariables.map((variable) => ({
+            key: variable.key,
+            value: decrypt(variable.encryptedValue),
+          }))
+
+          await runDockerContainer({
+            imageTag: imageRef,
+            containerName,
+            containerPort,
+            subdomain,
+            envVars,
+            onLog: (line) => {
+              process.stdout.write(`[${deploymentId}] ${line}`)
+            },
+          })
+
+          const containerStatus = await inspectDockerContainer(containerName)
+
+          if (containerStatus !== 'running') {
+            throw new Error(
+              `Docker container did not start correctly. Status: ${containerStatus}`,
+            )
+          }
         }
+
+        createdContainerName = usesLocalDocker ? containerName : ''
+        const imageTag = imageRef
 
         await prisma.deploymentActivity.create({
           data: {
@@ -324,7 +411,7 @@ require('dotenv').config()
           },
         })
 
-        await waitForHttpHealth(healthCheckUrl, { hostHeader: subdomain })
+        await waitForHttpHealth(localUrl, hostHeader ? { hostHeader } : {})
 
         await prisma.deploymentActivity.create({
           data: {
@@ -385,7 +472,7 @@ require('dotenv').config()
               type: 'BUILD_COMPLETED',
               fromStatus: 'BUILDING',
               toStatus: 'READY',
-              message: 'Docker container started successfully.',
+              message: 'Deployment is live.',
               metadata: {
                 imageTag,
                 containerName,
@@ -420,22 +507,38 @@ require('dotenv').config()
           })
         }
 
-        const runtimeLogWriter = createDeploymentLogWriter({
-          deploymentId,
-          source: 'RUNTIME',
-        })
+        // Runtime logs: local Docker hosts stream `docker logs` into Postgres
+        // (same as before). On Render the container lives on Render's
+        // platform, so runtime logs live in the Render dashboard — the
+        // RUNTIME channel stays empty rather than faking data.
+        if (usesLocalDocker) {
+          const runtimeLogWriter = createDeploymentLogWriter({
+            deploymentId,
+            source: 'RUNTIME',
+          })
 
-        const runtimeLogProcess = followDockerContainerLogs({
-          containerName,
-          onLog: (line) => {
-            runtimeLogWriter.write(line)
-          },
-        })
+          const runtimeLogProcess = followDockerContainerLogs({
+            containerName,
+            onLog: (line) => {
+              runtimeLogWriter.write(line)
+            },
+          })
 
-        runtimeLogFollowers.set(deploymentId, {
-          process: runtimeLogProcess,
-          writer: runtimeLogWriter,
-        })
+          runtimeLogFollowers.set(deploymentId, {
+            process: runtimeLogProcess,
+            writer: runtimeLogWriter,
+          })
+        } else {
+          await prisma.deploymentActivity.create({
+            data: {
+              deploymentId,
+              type: 'STATUS_CHANGED',
+              fromStatus: 'READY',
+              toStatus: 'READY',
+              message: 'Runtime logs are available in the Render dashboard for this service.',
+            },
+          })
+        }
 
         let screenshotPath = ''
 
@@ -541,9 +644,9 @@ require('dotenv').config()
 
         throw error
       } finally {
-        // The extracted source is only needed until `docker build` has read it.
-        // Whether the deployment succeeded or failed, keeping it serves no
-        // purpose and every deployment would otherwise leave a copy behind.
+        // The new pipeline never downloads source locally (Actions checks out
+        // the repo itself). The cleanup stays as a no-op guard for any legacy
+        // tmp folders from before the migration.
         await cleanupRepositoryPath(repositoryPath, deploymentId)
       }
     },

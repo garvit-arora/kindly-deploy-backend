@@ -255,7 +255,10 @@ router.get('/:deploymentId/logs/stream', async (req, res) => {
         break
       }
 
-      await new Promise((resolve) => setTimeout(resolve, 1000))
+      // 3s poll: each tick is 2 Postgres queries per open stream. 1s kept a
+      // connection + queries hot for the whole build; 3s is invisible in the UI
+      // (same SSE events, same order) and cuts DB load ~3x on Render free.
+      await new Promise((resolve) => setTimeout(resolve, 3000))
     }
 
     res.end()

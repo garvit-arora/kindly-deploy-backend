@@ -1,0 +1,43 @@
+# Render blueprint for the KindlyDeploy API (free tier friendly).
+# The worker/supervisor run as a background worker on the same repo.
+services:
+  - type: web
+    name: kindlydeploy-api
+    runtime: node
+    plan: free
+    buildCommand: npm install && npx prisma generate
+    startCommand: node server.js
+    healthCheckPath: /api/keepalive
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_CALLBACK_URL
+        sync: false
+      - key: GITHUB_APP_ID
+        sync: false
+      - key: GITHUB_APP_SLUG
+        sync: false
+      - key: GITHUB_PRIVATE_KEY_BASE64
+        sync: false
+      - key: GITHUB_WEBHOOK_SECRET
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: GITHUB_BUILDER_REPO
+        sync: false
+      - key: GHCR_NAMESPACE
+        sync: false
+      - key: BUILDER_PAT
+        sync: false
+      - key: RENDER_API_KEY
+        sync: false

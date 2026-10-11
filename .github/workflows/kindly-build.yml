@@ -1,0 +1,97 @@
+name: KindlyDeploy image build
+
+run-name: build ${{ inputs.deployment_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment_id:
+        description: KindlyDeploy deployment id (used for image tag + run correlation)
+        required: true
+        type: string
+      repository:
+        description: User repository in owner/name form to build
+        required: true
+        type: string
+      ref:
+        description: Commit SHA or branch to build
+        required: true
+        type: string
+      build_strategy:
+        description: DOCKERFILE, NODE_FRONTEND or NODE_BACKEND
+        required: true
+        default: DOCKERFILE
+        type: string
+      dockerfile_path:
+        description: Path to the Dockerfile inside the repo (DOCKERFILE strategy)
+        required: false
+        default: Dockerfile
+        type: string
+      image_ref:
+        description: Full GHCR image ref without digest, e.g. ghcr.io/<ns>/kindlydeploy:<deployment>-<shortsha>
+        required: true
+        type: string
+      repo_token:
+        description: Short-lived GitHub App installation token with contents:read on the user repo
+        required: true
+        type: string
+      generated_dockerfile_b64:
+        description: Base64 generated Dockerfile for NODE_* strategies (empty for DOCKERFILE)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out user repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.ref }}
+          token: ${{ inputs.repo_token }}
+          path: src
+
+      - name: Write generated Dockerfile (NODE_* strategies)
+        if: ${{ inputs.build_strategy != 'DOCKERFILE' }}
+        run: |
+          echo "$GENERATED_DOCKERFILE_B64" | base64 -d > "src/Dockerfile"
+          cat "src/Dockerfile"
+        env:
+          GENERATED_DOCKERFILE_B64: ${{ inputs.generated_dockerfile_b64 }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push to GHCR
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ./src
+          file: ./src/${{ inputs.dockerfile_path }}
+          push: true
+          tags: ${{ inputs.image_ref }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        run: |
+          echo "### KindlyDeploy build" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- deployment: \`${{ inputs.deployment_id }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- repo: \`${{ inputs.repository }}@${{ inputs.ref }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- strategy: \`${{ inputs.build_strategy }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- image: \`${{ inputs.image_ref }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- digest: \`${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"

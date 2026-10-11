@@ -70,6 +70,13 @@ function runDockerContainer({
       })
   }
 
+function runDockerPull({ imageRef, onLog }) {
+    return runDockerCommand({
+        args: ['pull', imageRef],
+        onLog,
+    })
+}
+
 function runDockerBuild({ repositoryPath, imageTag, onLog }) {
     return runDockerCommand({
         args: ['build', '--tag', imageTag, '.'],
@@ -162,6 +169,7 @@ module.exports = {
   stopDockerContainer,
   removeDockerImage,
   runDockerBuild,
+  runDockerPull,
   runDockerContainer,
   inspectDockerContainer,
   getDockerHostPort,

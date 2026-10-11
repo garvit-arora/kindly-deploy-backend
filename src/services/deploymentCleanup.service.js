@@ -93,7 +93,13 @@ async function stopSupersededDeploymentContainer({
 
   const deployment = check.deployment
 
-  await stopDockerContainer(deployment.containerName)
+  // Render-hosted deployments (GHCR image + Render service id) have no local
+  // Docker container/image to reclaim: Render keeps serving the newest deploy
+  // and old GHCR tags simply stay in the registry. Mark stopped and skip the
+  // Docker calls, which would otherwise fail forever on a host without Docker.
+  const isRenderHosted =
+    (deployment.imageTag || '').startsWith('ghcr.io/') &&
+    !(deployment.containerName || '').startsWith('kindlydeploy-')
 
   // The grace window has closed, so nothing can be rolled back to this
   // container any more. Reclaim its disk: a stopped container still holds its
@@ -102,25 +108,29 @@ async function stopSupersededDeploymentContainer({
   // not turn a successful stop into a failed job.
   const reclaimed = { container: false, image: false }
 
-  try {
-    await removeDockerContainer(deployment.containerName)
-    reclaimed.container = true
-  } catch (removeContainerError) {
-    console.error(
-      `Could not remove container ${deployment.containerName}:`,
-      removeContainerError.message,
-    )
-  }
+  if (!isRenderHosted) {
+    await stopDockerContainer(deployment.containerName)
 
-  if (deployment.imageTag) {
     try {
-      await removeDockerImage(deployment.imageTag)
-      reclaimed.image = true
-    } catch (removeImageError) {
+      await removeDockerContainer(deployment.containerName)
+      reclaimed.container = true
+    } catch (removeContainerError) {
       console.error(
-        `Could not remove image ${deployment.imageTag}:`,
-        removeImageError.message,
+        `Could not remove container ${deployment.containerName}:`,
+        removeContainerError.message,
       )
+    }
+
+    if (deployment.imageTag) {
+      try {
+        await removeDockerImage(deployment.imageTag)
+        reclaimed.image = true
+      } catch (removeImageError) {
+        console.error(
+          `Could not remove image ${deployment.imageTag}:`,
+          removeImageError.message,
+        )
+      }
     }
   }
 

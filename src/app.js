@@ -68,6 +68,14 @@ const express = require('express');
   app.use('/api/deployments', deploymentRoutes)
   app.use('/api/account', accountRoutes)
   app.use('/api/domains', domainRoutes)
+  // Ultra-light keep-alive for Render free tier (no auth, no DB, no Redis).
+  // Point an external cron (GitHub Actions schedule, cron-job.org, UptimeRobot)
+  // here every ~10 minutes so the service does not sleep. Costs nothing on
+  // Upstash/Prisma because it touches neither.
+  app.get('/api/keepalive', (req, res) => {
+    return res.status(200).json({ status: 'ok', ts: Date.now() })
+  })
+
   app.get('/api/health', async (req, res) => {
       try {
           await prisma.$queryRaw`SELECT 1`
