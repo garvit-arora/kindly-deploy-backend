@@ -14,6 +14,12 @@ jobs:
     steps:
       - name: Ping keepalive endpoint
         run: |
+          if [ -z "$KEEPALIVE_URL" ]; then
+            echo "::warning::RENDER_KEEPALIVE_URL is not configured; skipping keep-alive ping."
+            echo "Keep-alive ping skipped: configure the RENDER_KEEPALIVE_URL secret to enable it." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
           curl -fsS --max-time 60 "$KEEPALIVE_URL" > /dev/null
           echo "Keep-alive ping OK."
         env:
